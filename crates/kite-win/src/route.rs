@@ -8,19 +8,23 @@ use crate::check;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::ptr::null;
-use windows_sys::Win32::Foundation::ERROR_NOT_FOUND;
-use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_FILE_NOT_FOUND};
+use windows_sys::Win32::Foundation::{
+    ERROR_BUFFER_OVERFLOW, ERROR_FILE_NOT_FOUND, ERROR_NOT_FOUND,
+};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     ConvertInterfaceAliasToLuid, ConvertInterfaceIndexToLuid, CreateIpForwardEntry2,
-    DeleteIpForwardEntry2, GetAdaptersAddresses, GetBestRoute2, GetIfEntry2,
-    InitializeIpForwardEntry, SetInterfaceDnsSettings, DNS_INTERFACE_SETTINGS,
-    DNS_INTERFACE_SETTINGS_VERSION1, DNS_SETTING_NAMESERVER, GAA_FLAG_SKIP_ANYCAST,
-    GAA_FLAG_SKIP_FRIENDLY_NAME, GAA_FLAG_SKIP_MULTICAST, GAA_FLAG_SKIP_UNICAST,
-    IP_ADAPTER_ADDRESSES_LH, MIB_IF_ROW2, MIB_IPFORWARD_ROW2,
+    CreateIpNetEntry2, DeleteIpForwardEntry2, DeleteIpNetEntry2, GetAdaptersAddresses,
+    GetBestRoute2, GetIfEntry2, GetIpInterfaceEntry, InitializeIpForwardEntry,
+    InitializeIpInterfaceEntry, SetInterfaceDnsSettings, SetIpInterfaceEntry,
+    DNS_INTERFACE_SETTINGS, DNS_INTERFACE_SETTINGS_VERSION1, DNS_SETTING_NAMESERVER,
+    GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_FRIENDLY_NAME, GAA_FLAG_SKIP_MULTICAST,
+    GAA_FLAG_SKIP_UNICAST, IP_ADAPTER_ADDRESSES_LH, MIB_IF_ROW2, MIB_IPFORWARD_ROW2,
+    MIB_IPINTERFACE_ROW, MIB_IPNET_ROW2,
 };
 use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
-use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6, SOCKADDR_INET};
-use windows_sys::Win32::Networking::WinSock::{AF_UNSPEC, SOCKADDR_IN6, SOCKET_ADDRESS};
+use windows_sys::Win32::Networking::WinSock::{
+    NlnsPermanent, AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_IN6, SOCKADDR_INET, SOCKET_ADDRESS,
+};
 
 /// `MIB_IPPROTO_NETMGMT`: a route set by a program, as `route add` does.
 const NETMGMT: i32 = 3;
@@ -230,6 +234,69 @@ pub fn luid_of_alias(alias: &str) -> io::Result<Option<u64>> {
     }
 }
 
+fn tunnel_interface_row(luid: u64, family: u16) -> MIB_IPINTERFACE_ROW {
+    let mut row = MIB_IPINTERFACE_ROW::default();
+    // SAFETY: `InitializeIpInterfaceEntry` fills untouched members with NO_CHANGE sentinels.
+    unsafe { InitializeIpInterfaceEntry(&mut row) };
+    row.Family = family;
+    row.InterfaceLuid = NET_LUID_LH { Value: luid };
+    if family == AF_INET {
+        // IPv4 rejects `SitePrefixLength` above 32, including the NO_CHANGE sentinel.
+        row.SitePrefixLength = 0;
+    }
+    row.DadTransmits = 0;
+    row
+}
+
+fn disable_dad(luid: u64, family: u16, optional: bool) -> io::Result<()> {
+    if optional {
+        let mut probe = MIB_IPINTERFACE_ROW {
+            InterfaceLuid: NET_LUID_LH { Value: luid },
+            Family: family,
+            ..Default::default()
+        };
+        // SAFETY: `probe` names the interface family and LUID to query.
+        match unsafe { GetIpInterfaceEntry(&mut probe) } {
+            ERROR_NOT_FOUND => return Ok(()),
+            code => check(code)?,
+        }
+    }
+    let mut row = tunnel_interface_row(luid, family);
+    // SAFETY: `row` was initialized with `InitializeIpInterfaceEntry` and valid keys.
+    check(unsafe { SetIpInterfaceEntry(&mut row) })
+}
+
+fn set_permanent_neighbor(luid: u64, gateway: Ipv4Addr) -> io::Result<()> {
+    // SAFETY: `MIB_IPNET_ROW2` is plain data and all zeroes is valid before filling fields.
+    let mut net: MIB_IPNET_ROW2 = unsafe { std::mem::zeroed() };
+    net.Address = inet(gateway.into());
+    net.InterfaceLuid = NET_LUID_LH { Value: luid };
+    net.PhysicalAddressLength = 0;
+    net.State = NlnsPermanent;
+    // SAFETY: `net` identifies the neighbor entry by address and interface LUID.
+    match unsafe { DeleteIpNetEntry2(&net) } {
+        0 | ERROR_NOT_FOUND | ERROR_FILE_NOT_FOUND => {}
+        code => check(code)?,
+    }
+    // SAFETY: `net` is fully initialized with a permanent empty-MAC entry for the L3 gateway.
+    check(unsafe { CreateIpNetEntry2(&net) })
+}
+
+/// Disables DAD on `luid` and installs a permanent neighbor entry for `gateway`, so Windows NCSI
+/// does not mark an L3 Wintun tunnel unreachable with ARP probes.
+pub fn tune_tunnel_interface(luid: u64, gateway: Ipv4Addr) -> io::Result<()> {
+    let mut first = Ok(());
+    let mut note = |r: io::Result<()>| {
+        if first.is_ok() {
+            first = r;
+        }
+    };
+    note(disable_dad(luid, AF_INET, false));
+    note(disable_dad(luid, AF_INET6, true));
+    note(set_permanent_neighbor(luid, gateway));
+    first
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -269,5 +336,24 @@ mod tests {
     #[test]
     fn an_interface_that_is_not_there_is_none() {
         assert_eq!(luid_of_alias("kite-no-such-interface").unwrap(), None);
+    }
+
+    #[test]
+    fn tunnel_interface_row_clears_dad_and_keeps_ipv6_prefix_sentinel() {
+        let v4 = tunnel_interface_row(1, AF_INET);
+        assert_eq!(v4.Family, AF_INET);
+        // SAFETY: `Value` is a plain `u64` view of `NET_LUID_LH` initialized in `tunnel_interface_row`.
+        assert_eq!(unsafe { v4.InterfaceLuid.Value }, 1);
+        assert_eq!(v4.SitePrefixLength, 0);
+        assert_eq!(v4.DadTransmits, 0);
+        assert_eq!(v4.MaxReassemblySize, u32::MAX);
+
+        let v6 = tunnel_interface_row(2, AF_INET6);
+        assert_eq!(v6.Family, AF_INET6);
+        // SAFETY: `Value` is a plain `u64` view of `NET_LUID_LH` initialized in `tunnel_interface_row`.
+        assert_eq!(unsafe { v6.InterfaceLuid.Value }, 2);
+        assert_eq!(v6.SitePrefixLength, u32::MAX);
+        assert_eq!(v6.DadTransmits, 0);
+        assert_eq!(v6.MaxReassemblySize, u32::MAX);
     }
 }

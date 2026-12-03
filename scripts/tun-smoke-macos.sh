@@ -8,8 +8,9 @@
 # of the network.
 #
 # It also tests the kill switch: with the tunnel's routes taken away, as if the device were gone, a
-# connection to 1.1.1.1 and a DNS query to 8.8.8.8 must fail while the kill switch is on and the
-# relay is dead, and work again after disconnect. A daemon that is killed leaves the block up until
+# TCP connection to 1.0.0.1 and a DNS query to 8.8.8.8 must fail while the kill switch is on and the
+# relay is dead, and work again after disconnect. Without the switch, clean disconnect also restores
+# direct connectivity. A daemon that is killed leaves the block up until
 # `kite restore`. It needs a working Internet connection for that, and pf must be as it was (off
 # or on) before and after.
 #
@@ -26,12 +27,18 @@ set -euo pipefail
 KITE=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 RELAY_DEV=$(cd "$(dirname "$2")" && pwd)/$(basename "$2")
 RELAY=127.0.0.1:7000
+TCP_TARGET=1.0.0.1
+DNS_TARGET=8.8.8.8
 WORK=$(mktemp -d)
 SOCK=$WORK/kite.sock
 pids=""
 
 fail() {
+  local target
   echo "FAIL: $*" >&2
+  for target in "$TCP_TARGET" "$DNS_TARGET"; do
+    echo "route to $target uses: $(route_device "$target" 2>/dev/null || true)" >&2
+  done
   for log in "$WORK"/*.log; do
     echo "--- $log" >&2
     cat "$log" >&2 || true
@@ -103,41 +110,70 @@ block return out quick on ! utun9 inet6 proto icmp6 all icmp6-type { 128, 129, 1
 block return out quick on ! utun9 proto { 4, 41, 47, 50, 51, 103, 112, 115, 132 } all
 RULES
 
-# A connection and a DNS query that do not use the tunnel's routes, to servers outside this machine.
-reach() { curl -sS -o /dev/null --connect-timeout 5 -m 8 http://1.1.1.1/ >/dev/null 2>&1; }
+# Use a different address from the tunnel's resolver and its HTTP check. On macOS, nc -O -b uses
+# IP_BOUND_IF, so the test controls the interface and checks only the TCP handshake.
+reach() { LC_ALL=C /usr/bin/nc -n -z -v -O -G 5 -b "$tcp_uplink" "$TCP_TARGET" 443; }
 # An answer is an address: dig prints its errors ("no servers could be reached") on stdout too.
-reach_dns() { dig +time=3 +tries=1 +short @8.8.8.8 example.com 2>/dev/null | grep -Eq '^[0-9]+[.][0-9]+[.][0-9]+[.][0-9]+$'; }
+reach_dns() {
+  dig -b "$dns_source" +time=3 +tries=1 +short "@$DNS_TARGET" example.com 2>/dev/null |
+    grep -Eq '^[0-9]+[.][0-9]+[.][0-9]+[.][0-9]+$'
+}
 # What got out, and what pf did about it, for the log of a failure.
 explain_leak() {
-  echo "--- dig @8.8.8.8 example.com" >&2
-  dig +time=3 +tries=1 @8.8.8.8 example.com >&2 2>&1 || true
+  echo "--- dig from the uplink to @$DNS_TARGET" >&2
+  dig -b "$dns_source" +time=3 +tries=1 "@$DNS_TARGET" example.com >&2 2>&1 || true
   echo "--- pf rules of the kill switch, with counters" >&2
   pfctl -a com.apple/kite -s rules -v >&2 2>&1 || true
   pfctl -a com.apple/kite/block -s rules -v >&2 2>&1 || true
   echo "--- pf main ruleset" >&2
   pfctl -s rules >&2 2>&1 || true
-  echo "--- routes to 8.8.8.8" >&2
-  route -n get 8.8.8.8 >&2 2>&1 || true
+  echo "--- routes to $DNS_TARGET" >&2
+  route -n get "$DNS_TARGET" >&2 2>&1 || true
 }
-# As if the device were gone: the service and the routes of the tunnel off, the rest of the tunnel
-# as it was.
+# Remove the tunnel routes while keeping the firewall and DNS state available for inspection.
 drop_routes() {
+  local dev
+  dev=$(tunnel_device)
   scutil <<<'remove State:/Network/Service/kite/IPv4'
-  sleep 1
-  for half in 0.0.0.0/1 128.0.0.0/1; do route -n delete -inet "$half" >/dev/null 2>&1 || true; done
-  for half in ::/1 8000::/1; do route -n delete -inet6 "$half" >/dev/null 2>&1 || true; done
-  sleep 1
+  [ -n "$dev" ] || return 0
+  for half in 0.0.0.0/1 128.0.0.0/1; do route -n delete -inet "$half" -interface "$dev" >/dev/null 2>&1 || true; done
+  for half in ::/1 8000::/1; do route -n delete -inet6 "$half" -interface "$dev" >/dev/null 2>&1 || true; done
+}
+# configd updates the primary route asynchronously. A blocked probe only tests pf once the uplink
+# route is back.
+uplink_routes() {
+  [ "$(route_device "$TCP_TARGET")" = "$tcp_uplink" ] &&
+    [ "$(route_device "$DNS_TARGET")" = "$dns_uplink" ]
 }
 assert_open() {
-  reach || fail "$1: a connection to 1.1.1.1 does not get out"
-  reach_dns || fail "$1: a DNS query to 8.8.8.8 gets no answer"
+  wait_for "the uplink routes ($1)" uplink_routes
+  reach || fail "$1: a connection to $TCP_TARGET does not get out"
+  reach_dns || fail "$1: a DNS query to $DNS_TARGET gets no answer"
+}
+blocked_packets() {
+  pfctl -a com.apple/kite/block -s rules -v 2>/dev/null |
+    awk -v protocol="$1" '
+      $1 == "block" || $2 == "block" { selected = index($0, " proto " protocol " ") }
+      selected { for (i = 1; i < NF; i++) if ($i == "Packets:") total += $(i+1) }
+      END { print total+0 }
+    '
 }
 assert_blocked() {
-  if reach; then fail "$1: a connection to 1.1.1.1 got out of the computer"; fi
+  wait_for "the uplink routes ($1)" uplink_routes
+  local result before
+  before=$(blocked_packets tcp) || fail "$1: cannot read TCP block counters"
+  if result=$(reach 2>&1); then fail "$1: a connection to $TCP_TARGET got out of the computer"; fi
+  case $result in
+    *"failed: Connection refused"* | *"failed: Operation timed out"* | *"failed: Connection reset by peer"*) ;;
+    *) fail "$1: unexpected TCP probe result: $result" ;;
+  esac
+  [ "$(blocked_packets tcp)" -gt "$before" ] || fail "$1: pf matched no TCP packets"
+  before=$(blocked_packets udp) || fail "$1: cannot read UDP block counters"
   if reach_dns; then
     explain_leak
-    fail "$1: a DNS query to 8.8.8.8 got out of the computer"
+    fail "$1: a DNS query to $DNS_TARGET got out of the computer"
   fi
+  [ "$(blocked_packets udp)" -gt "$before" ] || fail "$1: pf matched no UDP packets"
 }
 
 is_up() {
@@ -181,6 +217,12 @@ assert_clean() {
 
 resolves || fail "this machine cannot resolve names before the test"
 assert_clean "before the test"
+tcp_uplink=$(route_device "$TCP_TARGET") || fail "missing TCP probe route before the test"
+dns_uplink=$(route_device "$DNS_TARGET") || fail "missing DNS probe route before the test"
+if [ -z "$tcp_uplink" ] || [ -z "$dns_uplink" ]; then fail "missing uplink routes before the test"; fi
+dns_source=$(ifconfig "$dns_uplink" inet | awk '/^[[:space:]]*inet / && !seen++ { print $2 }')
+[ -n "$dns_source" ] || fail "the DNS uplink has no IPv4 address"
+assert_open "before the test"
 
 start_relay() { # log name
   "$RELAY_DEV" "$RELAY" --refuse-external >"$WORK/$1.log" 2>&1 &
@@ -216,12 +258,10 @@ pair relay
 kite connect --tcp "$RELAY" --tun
 assert_up
 kite status
-# Without the kill switch nothing stops a connection that does not use the tunnel's routes; this is
-# what the next part must see blocked.
-drop_routes
-assert_open "without the kill switch, tunnel routes gone"
 kite disconnect
 assert_clean "after disconnect"
+assert_open "after disconnect without the kill switch"
+echo "uplink TCP and DNS work after disconnect without the kill switch"
 
 # The kill switch: the phone goes away, the tunnel's routes go too, and nothing may leave.
 kite connect --tcp "$RELAY" --tun --kill-switch
@@ -264,14 +304,19 @@ echo "kill switch: lifted by disconnect"
 start_relay relay2
 pair relay2
 
-# A firewall the user switched on stays on, and one that was off goes off again (checked above).
+# A firewall the user switched on stays on, with its own rules intact.
 if [ "$PF_BEFORE" != Enabled ]; then pfctl -e >/dev/null 2>&1 || true; fi
+pfctl -a com.apple/zzz-kite-test -f - <<<'block drop out quick inet proto tcp from any to 192.0.2.1 port 80'
+independent_rules() { pfctl -a com.apple/zzz-kite-test -s rules 2>/dev/null; }
+rules_before=$(independent_rules)
+[ -n "$rules_before" ] || fail "the independent anchor has no rules"
 kite connect --tcp "$RELAY" --tun --kill-switch
 assert_up
 kite disconnect
 gone() { [ -z "$(tunnel_device)" ] && [ -z "$(anchor_rules)" ] && [ -z "$(block_rules)" ]; }
 wait_for "the tunnel to be removed" gone
 [ "$(pf_status)" = Enabled ] || fail "kite switched off a firewall that was on"
+[ "$(independent_rules)" = "$rules_before" ] || fail "disconnect changed the independent anchor"
 if [ "$PF_BEFORE" != Enabled ]; then pfctl -d >/dev/null 2>&1 || true; fi
 wait_for "names to resolve again" resolves
 echo "pf stays on when it was on"
@@ -283,8 +328,12 @@ kill -9 "$daemon"
 wait "$daemon" 2>/dev/null || true
 sleep 2
 echo "after the kill: device=$(tunnel_device) resolver=$(dns_key && echo yes || echo no)"
+dns_key || fail "the tunnel resolver disappeared after the daemon was killed"
+drop_routes
 assert_blocked "after the daemon was killed with the kill switch on"
 "$KITE" restore || fail "kite restore failed"
 assert_clean "after kill and restore"
 assert_open "after kill and restore"
+[ "$(independent_rules)" = "$rules_before" ] || fail "restore changed the independent anchor"
+echo "independent pf rules survived disconnect and restore"
 echo "ok"

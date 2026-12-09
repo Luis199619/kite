@@ -78,8 +78,8 @@ const PROBES: [IpAddr; 2] = [
 ];
 /// How often the adapter's DNS server follows a second VPN coming and going.
 const FOLLOW: Duration = Duration::from_secs(2);
-/// Longest wait for PowerShell.
-const POWERSHELL_TIMEOUT: Duration = Duration::from_secs(15);
+/// Longest wait for PowerShell: DnsClient can take over 15 s to load, and Disconnect has 30 s.
+const POWERSHELL_TIMEOUT: Duration = Duration::from_secs(25);
 /// How long the tunnel's tasks get to finish once the tunnel is told to end. Past it they are
 /// dropped: with many open connections, or a task that does not answer, a disconnect would
 /// otherwise not end.
